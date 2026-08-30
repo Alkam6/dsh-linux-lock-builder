@@ -35,6 +35,12 @@ const sha256 = (filePath) => crypto.createHash('sha256').update(fs.readFileSync(
 const walk = (directory, prefix = '') => {
   const found = []
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    if (prefix === '' && entry.name === '.git') {
+      if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
+        failures.push({ code: 'invalid_git_metadata_entry', path: '.git' })
+      }
+      continue
+    }
     const relative = prefix ? `${prefix}/${entry.name}` : entry.name
     const fullPath = path.join(directory, entry.name)
     if (entry.isSymbolicLink()) {
