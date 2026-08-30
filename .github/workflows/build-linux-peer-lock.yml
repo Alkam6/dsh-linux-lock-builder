@@ -1,0 +1,232 @@
+name: Build DSH 0.1.1-rc.2 Linux peer lock candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-linux-lock-0.1.1-rc.2
+  cancel-in-progress: false
+
+jobs:
+  build-lock:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DSH_VERSION: 0.1.1-rc.2
+      NODE_VERSION: '24.14.1'
+      NPM_VERSION: '11.11.0'
+      OFFICIAL_REGISTRY: https://registry.npmjs.org/
+      EXPECTED_PACKAGE_SHA256: d98f2877b0f4c911763b528b9e6e872c1c35ccbec48318666f5bb73fc393d4be
+      NODE_OPTIONS: --max-old-space-size=6144
+
+    steps:
+      - name: Checkout candidate without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up exact Node runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.14.1'
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Validate tracked candidate contract
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node scripts/static-validate.mjs
+
+      - name: Prepare isolated npm toolchain and build directories
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          test "$RUNNER_OS" = 'Linux'
+          test "$RUNNER_ARCH" = 'X64'
+          test "$(uname -m)" = 'x86_64'
+          test "$(node -p 'process.platform')" = 'linux'
+          test "$(node -p 'process.arch')" = 'x64'
+          test "$(node --version)" = "v${NODE_VERSION}"
+
+          glibc_version="$(getconf GNU_LIBC_VERSION)"
+          case "$glibc_version" in
+            'glibc '*) ;;
+            *) printf 'Unexpected libc: %s\n' "$glibc_version" >&2; exit 1 ;;
+          esac
+
+          test "$(sha256sum package.json | awk '{print $1}')" = "$EXPECTED_PACKAGE_SHA256"
+          test ! -e package-lock.json
+          test ! -e node_modules
+          test ! -e .npmrc
+
+          build_root="${RUNNER_TEMP}/dsh-lock-builder"
+          test ! -e "$build_root"
+          mkdir -p \
+            "$build_root/home" \
+            "$build_root/npm-cache-a" \
+            "$build_root/npm-cache-b" \
+            "$build_root/candidate-a" \
+            "$build_root/candidate-b" \
+            "$build_root/result"
+
+          empty_user_config="$build_root/empty-user-npmrc"
+          empty_global_config="$build_root/empty-global-npmrc"
+          : > "$empty_user_config"
+          : > "$empty_global_config"
+          test ! -s "$empty_user_config"
+          test ! -s "$empty_global_config"
+
+          test "$(npm --version)" = "$NPM_VERSION"
+          npm_cli="$(readlink -f "$(command -v npm)")"
+          case "$npm_cli" in
+            "$RUNNER_TOOL_CACHE"/*) ;;
+            *) printf 'npm CLI escaped the setup-node tool cache: %s\n' "$npm_cli" >&2; exit 1 ;;
+          esac
+          npm_package_root="$(dirname "$(dirname "$npm_cli")")"
+          test -f "$npm_package_root/package.json"
+          test -f "$npm_cli"
+          test "$(node "$npm_cli" --version)" = "$NPM_VERSION"
+          test "$(node -p "require('$npm_package_root/package.json').version")" = "$NPM_VERSION"
+          npm_tree_sha256="$({ cd "$npm_package_root"; find . -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum | awk '{print $1}')"
+
+          install -m 0644 "$GITHUB_WORKSPACE/package.json" "$build_root/candidate-a/package.json"
+          install -m 0644 "$GITHUB_WORKSPACE/package.json" "$build_root/candidate-b/package.json"
+          test "$(sha256sum "$build_root/candidate-a/package.json" | awk '{print $1}')" = "$EXPECTED_PACKAGE_SHA256"
+          test "$(sha256sum "$build_root/candidate-b/package.json" | awk '{print $1}')" = "$EXPECTED_PACKAGE_SHA256"
+
+          printf 'BUILD_ROOT=%s\n' "$build_root" >> "$GITHUB_ENV"
+          printf 'BUILD_HOME=%s\n' "$build_root/home" >> "$GITHUB_ENV"
+          printf 'BUILD_A=%s\n' "$build_root/candidate-a" >> "$GITHUB_ENV"
+          printf 'BUILD_B=%s\n' "$build_root/candidate-b" >> "$GITHUB_ENV"
+          printf 'RESULT_DIR=%s\n' "$build_root/result" >> "$GITHUB_ENV"
+          printf 'EMPTY_USER_CONFIG=%s\n' "$empty_user_config" >> "$GITHUB_ENV"
+          printf 'EMPTY_GLOBAL_CONFIG=%s\n' "$empty_global_config" >> "$GITHUB_ENV"
+          printf 'NPM_PACKAGE_ROOT=%s\n' "$npm_package_root" >> "$GITHUB_ENV"
+          printf 'NPM_CLI=%s\n' "$npm_cli" >> "$GITHUB_ENV"
+          printf 'DSH_EVIDENCE_KERNEL=%s\n' "$(uname -sr)" >> "$GITHUB_ENV"
+          printf 'DSH_EVIDENCE_GLIBC=%s\n' "$glibc_version" >> "$GITHUB_ENV"
+          printf 'DSH_EVIDENCE_NPM_TREE_SHA256=%s\n' "$npm_tree_sha256" >> "$GITHUB_ENV"
+
+      - name: Generate two strict Linux peer locks and compare them
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          lock_flags=(
+            install
+            --package-lock-only
+            --lockfile-version=3
+            --ignore-scripts
+            --strict-peer-deps
+            --include=prod
+            --include=peer
+            --include=optional
+            --omit=dev
+            --install-strategy=hoisted
+            --os=linux
+            --cpu=x64
+            --libc=glibc
+            --save-exact
+            --no-audit
+            --no-fund
+            --registry=https://registry.npmjs.org/
+            --offline=false
+            --prefer-online
+          )
+
+          run_lock() {
+            local candidate_dir="$1"
+            local cache_dir="$2"
+            (
+              cd "$candidate_dir"
+              HOME="$BUILD_HOME" \
+              NPM_CONFIG_UPDATE_NOTIFIER=false \
+              node "$NPM_CLI" "${lock_flags[@]}" \
+                --cache="$cache_dir" \
+                --userconfig="$EMPTY_USER_CONFIG" \
+                --globalconfig="$EMPTY_GLOBAL_CONFIG"
+            )
+          }
+
+          run_lock "$BUILD_A" "$BUILD_ROOT/npm-cache-a"
+          run_lock "$BUILD_B" "$BUILD_ROOT/npm-cache-b"
+
+          test -f "$BUILD_A/package-lock.json"
+          test -f "$BUILD_B/package-lock.json"
+          test ! -e "$BUILD_A/node_modules"
+          test ! -e "$BUILD_B/node_modules"
+          test "$(sha256sum "$BUILD_A/package.json" | awk '{print $1}')" = "$EXPECTED_PACKAGE_SHA256"
+          test "$(sha256sum "$BUILD_B/package.json" | awk '{print $1}')" = "$EXPECTED_PACKAGE_SHA256"
+          cmp --silent "$BUILD_A/package-lock.json" "$BUILD_B/package-lock.json"
+
+          cat > "$RESULT_DIR/npm-command-template.txt" <<'COMMAND'
+          node "<npm-cli-from-node-24.14.1>" install --package-lock-only --lockfile-version=3 --ignore-scripts --strict-peer-deps --include=prod --include=peer --include=optional --omit=dev --install-strategy=hoisted --os=linux --cpu=x64 --libc=glibc --save-exact --no-audit --no-fund --registry=https://registry.npmjs.org/ --offline=false --prefer-online --cache="<isolated-cache>" --userconfig="<empty-user-npmrc>" --globalconfig="<empty-global-npmrc>"
+          COMMAND
+
+      - name: Verify the virtual dependency closure and package artifact
+        id: package_artifact
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          NPM_PACKAGE_ROOT="$NPM_PACKAGE_ROOT" \
+            node scripts/verify-lock.mjs "$BUILD_A" > "$RESULT_DIR/verification.json"
+
+          install -m 0644 "$BUILD_A/package.json" "$RESULT_DIR/package.json"
+          install -m 0644 "$BUILD_A/package-lock.json" "$RESULT_DIR/package-lock.json"
+
+          node scripts/write-provenance.mjs "$RESULT_DIR" > "$RESULT_DIR/provenance.json"
+
+          (
+            cd "$RESULT_DIR"
+            sha256sum \
+              package.json \
+              package-lock.json \
+              verification.json \
+              provenance.json \
+              npm-command-template.txt > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+
+          expected_entries=$'SHA256SUMS\tf\nnpm-command-template.txt\tf\npackage-lock.json\tf\npackage.json\tf\nprovenance.json\tf\nverification.json\tf'
+          actual_entries="$(find "$RESULT_DIR" -mindepth 1 -maxdepth 1 -printf '%f\t%y\n' | sort)"
+          test "$actual_entries" = "$expected_entries"
+          while IFS= read -r artifact_file; do
+            test -f "$RESULT_DIR/$artifact_file"
+            test ! -L "$RESULT_DIR/$artifact_file"
+            test "$(stat -c '%h' "$RESULT_DIR/$artifact_file")" = '1'
+          done <<'FILES'
+          SHA256SUMS
+          npm-command-template.txt
+          package-lock.json
+          package.json
+          provenance.json
+          verification.json
+          FILES
+
+          lock_sha="$(sha256sum "$RESULT_DIR/package-lock.json" | awk '{print $1}')"
+          printf 'artifact_name=dsh-linux-peer-lock-%s-%s-%s\n' \
+            "$DSH_VERSION" "${GITHUB_SHA:0:12}" "${lock_sha:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified candidate only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ steps.package_artifact.outputs.artifact_name }}
+          path: |
+            ${{ runner.temp }}/dsh-lock-builder/result/SHA256SUMS
+            ${{ runner.temp }}/dsh-lock-builder/result/npm-command-template.txt
+            ${{ runner.temp }}/dsh-lock-builder/result/package-lock.json
+            ${{ runner.temp }}/dsh-lock-builder/result/package.json
+            ${{ runner.temp }}/dsh-lock-builder/result/provenance.json
+            ${{ runner.temp }}/dsh-lock-builder/result/verification.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 9
+          overwrite: false
+          include-hidden-files: false
